@@ -6,7 +6,10 @@ use axhal::trap::{register_trap_handler, SYSCALL};
 use axerrno::LinuxError;
 use axtask::current;
 use axtask::TaskExtRef;
+use axhal::mem::{VirtAddr, PAGE_SIZE_4K};
 use axhal::paging::MappingFlags;
+use memory_addr::{MemoryAddr, VirtAddrRange};
+use alloc::vec;
 use arceos_posix_api as api;
 
 const SYS_IOCTL: usize = 29;
@@ -131,7 +134,6 @@ fn handle_syscall(tf: &TrapFrame, syscall_num: usize) -> isize {
     ret
 }
 
-#[allow(unused_variables)]
 fn sys_mmap(
     addr: *mut usize,
     length: usize,
@@ -140,7 +142,49 @@ fn sys_mmap(
     fd: i32,
     _offset: isize,
 ) -> isize {
-    unimplemented!("no sys_mmap!");
+    let prot = MmapProt::from_bits_truncate(prot);
+    let mmap_flags = MmapFlags::from_bits_truncate(flags);
+    if length == 0 {
+        return -LinuxError::EINVAL.code() as isize;
+    }
+    let len = (length + PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1);
+
+    let curr = current();
+    let aspace = curr.task_ext().aspace.clone();
+    let mut uspace = aspace.lock();
+
+    let hint = if addr.is_null() {
+        uspace.base()
+    } else {
+        VirtAddr::from(addr as usize)
+    };
+    let start = if !addr.is_null() && mmap_flags.contains(MmapFlags::MAP_FIXED) {
+        hint.align_down_4k()
+    } else {
+        let limit = VirtAddrRange::from_start_size(uspace.base(), uspace.size());
+        match uspace.find_free_area(hint, len, limit) {
+            Some(a) => a,
+            None => return -LinuxError::ENOMEM.code() as isize,
+        }
+    };
+
+    let mut data = vec![0u8; length];
+    if !mmap_flags.contains(MmapFlags::MAP_ANONYMOUS) {
+        let n = api::sys_read(fd, data.as_mut_ptr() as *mut c_void, length);
+        if n < 0 {
+            return n as isize;
+        }
+        data.truncate(n as usize);
+    }
+
+    let map_flags = MappingFlags::from(prot);
+    if uspace.map_alloc(start, len, map_flags, true).is_err() {
+        return -LinuxError::ENOMEM.code() as isize;
+    }
+    if !data.is_empty() && uspace.write(start, &data).is_err() {
+        return -LinuxError::EFAULT.code() as isize;
+    }
+    start.as_usize() as isize
 }
 
 fn sys_openat(dfd: c_int, fname: *const c_char, flags: c_int, mode: api::ctypes::mode_t) -> isize {
@@ -174,3 +218,4 @@ fn sys_ioctl(_fd: i32, _op: usize, _argp: *mut c_void) -> i32 {
     ax_println!("Ignore SYS_IOCTL");
     0
 }
+
